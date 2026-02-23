@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s # How often to check for updates
+
+scrape_configs:
+  - job_name: "postgres"
+    static_configs:
+      - targets: ["postgres-exporter:9187"] # Points to the middleman
+
+  - job_name: "kafka"
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
+
+  - job_name: "node-exporter"
+    static_configs:
+      - targets: ["node-exporter:9100"]

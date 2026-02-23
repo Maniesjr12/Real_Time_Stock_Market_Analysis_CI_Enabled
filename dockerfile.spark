@@ -1,0 +1,52 @@
+# Openjdk image has been deprecated so I am using vendor openjdk image
+FROM eclipse-temurin:17-jdk-jammy
+
+# --- Setup Base Dependencies ---
+USER root
+# Install utilities needed for download (curl) and monitoring (procps)
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl procps wget python3 python3-pip \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1. Copy the file from your Mac into the Docker image
+COPY requirements.txt /tmp/requirements.txt
+
+# 2. Run the install command pointing to that file
+RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
+
+
+# --- Environment Variables ---
+ENV SPARK_VERSION=3.5.4
+ENV HADOOP_VERSION=3
+ENV SPARK_HOME="/opt/spark"
+
+
+# Add Spark executables to the system path
+ENV PATH="${SPARK_HOME}/bin:${SPARK_HOME}/sbin:${PATH}"
+ENV PYSPARK_PYTHON=python3
+ENV PYSPARK_DRIVER_PYTHON=python3
+# Spark Master Configuration
+ENV SPARK_MASTER_PORT="7077"
+ENV SPARK_MASTER_HOST="spark-master"
+
+# --- Spark Installation ---
+# Add this near your other RUN commands
+RUN mkdir -p /opt/spark/events && chmod -R 777 /opt/spark/events
+RUN mkdir -p ${SPARK_HOME}
+WORKDIR ${SPARK_HOME}
+
+# Download and unpack Spark distribution (using -sS for quiet download)
+# Change the URL in your RUN command to this:
+RUN curl -sS https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION}.tgz -o spark.tgz \
+    && tar xvzf spark.tgz --directory ${SPARK_HOME} --strip-components 1 \
+    && rm -f spark.tgz
+
+# --- Configuration and JDBC ---
+# Copy spark-defaults.conf (must exist in your local directory)
+COPY ./spark-defaults.conf "${SPARK_HOME}/conf/"
+
+# Download PostgreSQL JDBC driver
+RUN curl -fSsL https://jdbc.postgresql.org/download/postgresql-42.7.4.jar -o ${SPARK_HOME}/jars/postgresql-42.7.4.jar
+# Expose Spark ports (Optional, but good practice for clarity)
+EXPOSE 7077 8080 8081 4040 18080

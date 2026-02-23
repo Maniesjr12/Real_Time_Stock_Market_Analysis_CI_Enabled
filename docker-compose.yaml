@@ -1,0 +1,249 @@
+networks:
+  testing-network:
+    driver: bridge
+
+services:
+  spark-master:
+    build:
+      context: .
+      dockerfile: dockerfile.spark
+    container_name: spark-master
+    networks:
+      - testing-network
+    command:
+      [
+        "/bin/bash",
+        "-c",
+        "/opt/spark/sbin/start-master.sh -p 7077 -h spark-master; tail -f /dev/null",
+      ]
+    ports:
+      - "9090:8080"
+      - "4040:4040"
+      - "7077:7077"
+    volumes:
+      - ./spark_scripts:/opt/spark/spark_app
+      - spark-events:/opt/spark/events
+    environment:
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_MASTER_PORT=7077
+
+  spark-worker:
+    build:
+      context: .
+      dockerfile: dockerfile.spark
+    container_name: spark-worker1
+    depends_on:
+      - spark-master
+    networks:
+      - testing-network
+    command:
+      [
+        "/bin/bash",
+        "-c",
+        "/opt/spark/sbin/start-worker.sh spark://spark-master:7077; tail -f /dev/null",
+      ]
+    volumes:
+      - spark-events:/opt/spark/events
+    environment:
+      - SPARK_MASTER_HOST=spark-master
+      - SPARK_WORKER_CORES=2
+      - SPARK_WORKER_MEMORY=4g
+
+  spark-history-server:
+    build:
+      context: .
+      dockerfile: dockerfile.spark
+    container_name: spark-history-server
+    networks:
+      - testing-network
+    command:
+      [
+        "/bin/bash",
+        "-c",
+        "/opt/spark/sbin/start-history-server.sh; tail -f /dev/null",
+      ]
+    volumes:
+      - spark-events:/opt/spark/events
+    ports:
+      - "18080:18080"
+
+  kafka:
+    image: confluentinc/cp-kafka:latest
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_KRAFT_MODE: "true"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      # We define two listeners: EXTERNAL (for your Mac) and INTERNAL (for Spark/Kafdrop)
+      KAFKA_LISTENERS: "EXTERNAL://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093"
+      KAFKA_ADVERTISED_LISTENERS: "EXTERNAL://localhost:9092,INTERNAL://kafka:29092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "INTERNAL"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LOG_DIRS: "/var/lib/kafka/data"
+      CLUSTER_ID: "Mk3OEYBSD34fcwNTJENDM2Qk"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_CONTROLLER_QUORUM_FETCH_TIMEOUT_MS: 30000
+      KAFKA_CONTROLLER_QUORUM_ELECTION_TIMEOUT_MS: 30000
+      KAFKA_BROKER_MAX_NODE_IDLE_MS: 60000
+
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "kafka-topics",
+          "--bootstrap-server",
+          "localhost:9092",
+          "--list",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - testing-network
+
+  kafka-ui:
+    image: obsidiandynamics/kafdrop
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "9000:9000"
+    environment:
+      # Now Kafdrop uses the INTERNAL listener on port 29092
+      KAFKA_BROKERCONNECT: "kafka:29092"
+    networks:
+      - testing-network
+
+  postgres:
+    image: postgres:13
+    restart: always
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - testing-network
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=password
+      - POSTGRES_DB=postgres
+    ports:
+      - "5432:5432"
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: pgadmin
+    networks:
+      - testing-network
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=root@root.com
+      - PGADMIN_DEFAULT_PASSWORD=root
+    ports:
+      - "8050:80"
+
+  # --- The Stock Data Producer (Plain Python) ---
+  stock-producer:
+    build:
+      context: .
+      dockerfile: dockerfile.spark
+    container_name: stock-producer
+    depends_on:
+      kafka:
+        condition: service_healthy # Wait for Kafka to be ready
+    networks:
+      - testing-network
+    volumes:
+      - ./spark_scripts:/opt/spark/spark_app
+    # Run the python script directly
+    command: /usr/bin/python3 /opt/spark/spark_app/producer/kafka_stream.py
+
+  # --- The Spark Streaming Consumer ---
+  spark-consumer:
+    build:
+      context: .
+      dockerfile: dockerfile.spark
+    container_name: spark-consumer
+    depends_on:
+      spark-master:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+    networks:
+      - testing-network
+    volumes:
+      - ./spark_scripts:/opt/spark/spark_app
+    # Automatically run spark-submit with the Kafka connector
+    command: >
+      spark-submit 
+      --master spark://spark-master:7077 
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4,org.postgresql:postgresql:42.7.2 
+      /opt/spark/spark_app/consumer/consumer.py
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter
+    container_name: postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://user:password@postgres:5432/postgres?sslmode=disable"
+    networks:
+      - testing-network
+    depends_on:
+      - postgres
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    container_name: kafka-exporter
+    command: ["--kafka.server=kafka:29092"] # Tell it where the broker is
+    networks:
+      - testing-network
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9308:9308"
+  node-exporter:
+    image: prom/node-exporter:latest
+    container_name: node-exporter
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+    command:
+      - "--path.procfs=/host/proc"
+      - "--path.rootfs=/rootfs"
+      - "--path.sysfs=/host/sys"
+      - "--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)"
+    ports:
+      - "9100:9100"
+    networks:
+      - testing-network
+
+  prometheus:
+    image: prom/prometheus
+    container_name: prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    ports:
+      - "9096:9090"
+    networks:
+      - testing-network
+  grafana:
+    image: grafana/grafana
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - testing-network
+
+volumes:
+  spark-events:
+  pgdata:
+  kafka_data:
