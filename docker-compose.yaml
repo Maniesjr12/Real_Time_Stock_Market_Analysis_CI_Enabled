@@ -10,6 +10,8 @@ services:
     container_name: spark-master
     networks:
       - testing-network
+    # FIX 1: --conf is NOT a valid flag for start-master.sh
+    # Use SPARK_MASTER_OPTS env var to pass Spark confs to the master process
     command:
       [
         "/bin/bash",
@@ -26,6 +28,8 @@ services:
     environment:
       - SPARK_MASTER_HOST=spark-master
       - SPARK_MASTER_PORT=7077
+      # FIX 1 (continued): Pass Prometheus conf via env var instead of --conf flag
+      - SPARK_DAEMON_JAVA_OPTS=-Dspark.ui.prometheus.enabled=true -Dspark.metrics.conf=/opt/spark/conf/metrics.properties
 
   spark-worker:
     build:
@@ -36,6 +40,7 @@ services:
       - spark-master
     networks:
       - testing-network
+    # FIX 2: Same issue — start-worker.sh doesn't accept --conf flags
     command:
       [
         "/bin/bash",
@@ -48,6 +53,8 @@ services:
       - SPARK_MASTER_HOST=spark-master
       - SPARK_WORKER_CORES=2
       - SPARK_WORKER_MEMORY=4g
+      # FIX 2 (continued): Pass Prometheus conf via env var
+      - SPARK_DAEMON_JAVA_OPTS=-Dspark.ui.prometheus.enabled=true -Dspark.metrics.conf=/opt/spark/conf/metrics.properties
 
   spark-history-server:
     build:
@@ -78,7 +85,6 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: "broker,controller"
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
-      # We define two listeners: EXTERNAL (for your Mac) and INTERNAL (for Spark/Kafdrop)
       KAFKA_LISTENERS: "EXTERNAL://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093"
       KAFKA_ADVERTISED_LISTENERS: "EXTERNAL://localhost:9092,INTERNAL://kafka:29092"
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "EXTERNAL:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
@@ -93,7 +99,6 @@ services:
       KAFKA_CONTROLLER_QUORUM_FETCH_TIMEOUT_MS: 30000
       KAFKA_CONTROLLER_QUORUM_ELECTION_TIMEOUT_MS: 30000
       KAFKA_BROKER_MAX_NODE_IDLE_MS: 60000
-
     healthcheck:
       test:
         [
@@ -120,7 +125,6 @@ services:
     ports:
       - "9000:9000"
     environment:
-      # Now Kafdrop uses the INTERNAL listener on port 29092
       KAFKA_BROKERCONNECT: "kafka:29092"
     networks:
       - testing-network
@@ -151,7 +155,6 @@ services:
     ports:
       - "8050:80"
 
-  # --- The Stock Data Producer (Plain Python) ---
   stock-producer:
     build:
       context: .
@@ -159,15 +162,13 @@ services:
     container_name: stock-producer
     depends_on:
       kafka:
-        condition: service_healthy # Wait for Kafka to be ready
+        condition: service_healthy
     networks:
       - testing-network
     volumes:
       - ./spark_scripts:/opt/spark/spark_app
-    # Run the python script directly
     command: /usr/bin/python3 /opt/spark/spark_app/producer/kafka_stream.py
 
-  # --- The Spark Streaming Consumer ---
   spark-consumer:
     build:
       context: .
@@ -182,12 +183,19 @@ services:
       - testing-network
     volumes:
       - ./spark_scripts:/opt/spark/spark_app
-    # Automatically run spark-submit with the Kafka connector
+    ports:
+      # FIX 3: Expose port 4042 on host (4040 is taken by spark-master, 4041 was already mapped)
+      # The driver UI runs on 4042 INSIDE the container, mapped to 4042 on host
+      - "4042:4042"
     command: >
-      spark-submit 
-      --master spark://spark-master:7077 
-      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4,org.postgresql:postgresql:42.7.2 
+      spark-submit
+      --master spark://spark-master:7077
+      --conf spark.ui.prometheus.enabled=true
+      --conf spark.metrics.conf=/opt/spark/conf/metrics.properties
+      --conf spark.ui.port=4042
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4,org.postgresql:postgresql:42.7.2
       /opt/spark/spark_app/consumer/consumer.py
+
   postgres-exporter:
     image: prometheuscommunity/postgres-exporter
     container_name: postgres-exporter
@@ -201,7 +209,7 @@ services:
   kafka-exporter:
     image: danielqsj/kafka-exporter:latest
     container_name: kafka-exporter
-    command: ["--kafka.server=kafka:29092"] # Tell it where the broker is
+    command: ["--kafka.server=kafka:29092"]
     networks:
       - testing-network
     depends_on:
@@ -209,6 +217,7 @@ services:
         condition: service_healthy
     ports:
       - "9308:9308"
+
   node-exporter:
     image: prom/node-exporter:latest
     container_name: node-exporter
@@ -235,6 +244,7 @@ services:
       - "9096:9090"
     networks:
       - testing-network
+
   grafana:
     image: grafana/grafana
     container_name: grafana

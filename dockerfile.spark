@@ -29,18 +29,20 @@ ENV PYSPARK_DRIVER_PYTHON=python3
 # Spark Master Configuration
 ENV SPARK_MASTER_PORT="7077"
 ENV SPARK_MASTER_HOST="spark-master"
-
+# Add this to your dockerfile.spark
 # --- Spark Installation ---
 # Add this near your other RUN commands
 RUN mkdir -p /opt/spark/events && chmod -R 777 /opt/spark/events
 RUN mkdir -p ${SPARK_HOME}
 WORKDIR ${SPARK_HOME}
 
+COPY metrics.properties ${SPARK_HOME}/conf/metrics.properties
 # Download and unpack Spark distribution (using -sS for quiet download)
 # Change the URL in your RUN command to this:
 RUN curl -sS https://archive.apache.org/dist/spark/spark-${SPARK_VERSION}/spark-${SPARK_VERSION}-bin-hadoop${HADOOP_VERSION}.tgz -o spark.tgz \
     && tar xvzf spark.tgz --directory ${SPARK_HOME} --strip-components 1 \
     && rm -f spark.tgz
+
 
 # --- Configuration and JDBC ---
 # Copy spark-defaults.conf (must exist in your local directory)
